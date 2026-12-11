@@ -60,7 +60,12 @@ from src.config import LATE_ARRIVAL_PENALTY, PRIORITY_WEIGHTS, TIME_EPSILON
 from src.domain.entities import Incident, Priority, Responder
 from src.domain.scenario import Scenario
 from src.planning.routing import Route, Router
-from src.planning.schedule import Assignment, compute_transit
+from src.planning.schedule import (
+    Activity,
+    Assignment,
+    compute_transit,
+    earliest_on_duty_start,
+)
 from src.planning.travel_time import EdgeCostModel
 
 logger = logging.getLogger(__name__)
@@ -82,6 +87,7 @@ class AllocationConfig:
     assign_score_floor: float = 0.1
     max_backtrack_nodes: int = 200_000
     lcv_simulation_budget: int = 500
+    require_shift_completion: bool = False
 
     def __post_init__(self) -> None:
         if set(Priority) - set(self.priority_weights):
@@ -123,7 +129,7 @@ class AllocationResult:
 
 @dataclass
 class _SearchState:
-    chains: dict[str, list[Assignment]]
+    chains: dict[str, list[Activity]]
     assignment_map: dict[str, Assignment]
     score: float
 
@@ -185,12 +191,35 @@ class ConstraintAllocator:
             for cap in r.capabilities:
                 self._capability_map.setdefault(cap, []).append(r)
 
+        # A2: an incident may require several skills at once.  The responder
+        # must hold the *full* superset.  Cache by the required-skill set so
+        # CSP and LCV reuse the same candidate list.
+        self._eligible_cache: dict[frozenset[str], list[Responder]] = {}
+
         self._incident_map: dict[str, Incident] = {}
+        # The cost model is static for a simulation, so routes can be reused
+        # across replans.  (If beliefs ever change mid-run, this cache must be
+        # invalidated explicitly.)
         self._route_cache: dict[tuple[str, str], Route | None] = {}
         self._now: float = 0.0
         # Diagnostic trace (for tests / report).
         self._trace_picks: list[str] = []
         self._trace_domains: list[list[str]] = []
+
+    # -- capability domain -------------------------------------------------
+
+    def _eligible_responders(
+        self, required: frozenset[str]
+    ) -> list[Responder]:
+        """Responders holding *every* required skill, in scenario order."""
+        cached = self._eligible_cache.get(required)
+        if cached is None:
+            cached = [
+                r for r in self._scenario.responders
+                if required <= r.capabilities
+            ]
+            self._eligible_cache[required] = cached
+        return cached
 
     # -- public ------------------------------------------------------------
 
@@ -199,7 +228,8 @@ class ConstraintAllocator:
             known_incidents: Sequence[Incident],
             *,
             now: float = 0.0,
-            initial_chains: dict[str, list[Assignment]] | None = None,
+            initial_chains: dict[str, Sequence[Activity]] | None = None,
+            incident_universe: Sequence[Incident] | None = None,
     ) -> AllocationResult:
         """Assign ``known_incidents`` to responders, respecting constraints.
 
@@ -217,15 +247,30 @@ class ConstraintAllocator:
             When provided, these assignments are treated as *fixed* — the
             search never undoes or modifies them, it only extends the
             chains with new incidents. ``None`` (default) = empty chains.
+        incident_universe
+            Incidents already known to the simulation, used to score
+            committed chains.  Required in generator mode, where
+            ``scenario.incidents`` is empty because future rows are never
+            pre-loaded.  Defaults to the scenario incidents.
         """
         self._incident_map = {i.incident_id: i for i in known_incidents}
-        self._route_cache = {}
+        self._score_map = {
+            i.incident_id: i
+            for i in (
+                list(incident_universe)
+                if incident_universe is not None
+                else list(self._all_incidents.values())
+            )
+        }
+        # Known scenarios may still contain incidents not present in the
+        # universe argument; keep them for scoring committed chains.
+        self._score_map.update(self._all_incidents)
         self._now = now
         self._trace_picks = []
         self._trace_domains = []
 
         if initial_chains is None:
-            chains_init: dict[str, list[Assignment]] = {
+            chains_init: dict[str, list[Activity]] = {
                 r.responder_id: [] for r in self._scenario.responders
             }
             initial_score = 0.0
@@ -285,10 +330,11 @@ class ConstraintAllocator:
             objective_value=best.score,
         )
 
-    def _score_initial_chain(self, chain: Sequence[Assignment]) -> float:
+    def _score_initial_chain(self, chain: Sequence[Activity]) -> float:
         return sum(
-            _score_assignment(a, self._all_incidents[a.incident_id], self._cfg)
+            _score_assignment(a, self._score_map[a.incident_id], self._cfg)
             for a in chain
+            if isinstance(a, Assignment)
         )
 
     @property
@@ -367,8 +413,8 @@ class ConstraintAllocator:
         best_domain: list[Responder] | None = None
         for iid in sorted(unassigned_ids):
             inc = self._incident_map[iid]
-            candidates = self._capability_map.get(
-                inc.required_capability, []
+            candidates = self._eligible_responders(
+                inc.required_capabilities
             )
             domain = [
                 r for r in candidates
@@ -451,8 +497,8 @@ class ConstraintAllocator:
                 after = self._compute_cached(r, trial_chain, other)
                 if after is not None:
                     continue
-                other_candidates = self._capability_map.get(
-                    other.required_capability, []
+                other_candidates = self._eligible_responders(
+                    other.required_capabilities
                 )
                 still_ok = False
                 for other_r in other_candidates:
@@ -479,7 +525,7 @@ class ConstraintAllocator:
     def _compute_cached(
         self,
         responder: Responder,
-        chain: list[Assignment],
+        chain: list[Activity],
         incident: Incident,
     ) -> Assignment | None:
         pos = responder.start_location if not chain else chain[-1].route.path[-1]
@@ -488,9 +534,17 @@ class ConstraintAllocator:
             return None
         ready = (
             max(responder.time_until_available, 0.0) if not chain
-            else chain[-1].busy_until
+            else chain[-1].end_time
         )
-        start = max(ready, incident.timestamp, self._now)
+        candidate = max(ready, incident.timestamp, self._now)
+        start = earliest_on_duty_start(
+            responder,
+            candidate,
+            route.total_time + incident.time_required,
+            require_completion=self._cfg.require_shift_completion,
+        )
+        if start is None:
+            return None
         arrival = start + route.total_time
         busy = arrival + incident.time_required
         return Assignment(
@@ -529,7 +583,8 @@ def greedy_allocate(
     cfg: AllocationConfig | None = None,
     *,
     now: float = 0.0,
-    initial_chains: dict[str, list[Assignment]] | None = None,
+    initial_chains: dict[str, Sequence[Activity]] | None = None,
+    incident_universe: Sequence[Incident] | None = None,
 ) -> AllocationResult:
     """Priority-sorted greedy dispatcher; no backtracking.
 
@@ -566,19 +621,29 @@ def greedy_allocate(
     """
     cfg = cfg or AllocationConfig()
 
-    if not known_incidents:
-        return AllocationResult(
-            assignments=[], unassigned_incident_ids=[], objective_value=0.0
+    eligible_cache: dict[frozenset[str], list[Responder]] = {}
+
+    def eligible(required: frozenset[str]) -> list[Responder]:
+        cached = eligible_cache.get(required)
+        if cached is None:
+            cached = [
+                r for r in scenario.responders
+                if required <= r.capabilities
+            ]
+            eligible_cache[required] = cached
+        return cached
+
+    incident_map_all = {
+        i.incident_id: i
+        for i in (
+            list(incident_universe)
+            if incident_universe is not None
+            else list(scenario.incidents)
         )
-
-    capability_map: dict[str, list[Responder]] = {}
-    for r in scenario.responders:
-        for cap in r.capabilities:
-            capability_map.setdefault(cap, []).append(r)
-
-    incident_map_all = {i.incident_id: i for i in scenario.incidents}
+    }
+    incident_map_all.update({i.incident_id: i for i in scenario.incidents})
     if initial_chains is None:
-        chains: dict[str, list[Assignment]] = {
+        chains: dict[str, list[Activity]] = {
             r.responder_id: [] for r in scenario.responders
         }
         initial_score = 0.0
@@ -597,6 +662,14 @@ def greedy_allocate(
             _score_assignment(a, incident_map_all[a.incident_id], cfg)
             for chain in chains.values()
             for a in chain
+            if isinstance(a, Assignment)
+        )
+
+    if not known_incidents:
+        return AllocationResult(
+            assignments=[],
+            unassigned_incident_ids=[],
+            objective_value=initial_score,
         )
 
     ordered = sorted(
@@ -617,9 +690,15 @@ def greedy_allocate(
         best_assignment: Assignment | None = None
         best_key: tuple[float, str] | None = None
 
-        for r in capability_map.get(inc.required_capability, []):
+        for r in eligible(inc.required_capabilities):
             trial = compute_transit(
-                r, chains[r.responder_id], inc, router, cost, now=now
+                r,
+                chains[r.responder_id],
+                inc,
+                router,
+                cost,
+                now=now,
+                require_shift_completion=cfg.require_shift_completion,
             )
             if trial is None:
                 continue
@@ -677,7 +756,8 @@ class GreedyAllocator:
         known_incidents: Sequence[Incident],
         *,
         now: float = 0.0,
-        initial_chains: dict[str, list[Assignment]] | None = None,
+        initial_chains: dict[str, Sequence[Activity]] | None = None,
+        incident_universe: Sequence[Incident] | None = None,
     ) -> AllocationResult:
         return greedy_allocate(
             self._scenario,
@@ -687,4 +767,5 @@ class GreedyAllocator:
             self._cfg,
             now=now,
             initial_chains=initial_chains,
+            incident_universe=incident_universe,
         )

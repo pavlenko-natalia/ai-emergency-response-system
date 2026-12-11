@@ -22,6 +22,7 @@ import csv
 import json
 import logging
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from src.domain.entities import (
     Road,
     RoadReport,
     RoadStatus,
+    ShiftInterval,
     TrafficState,
     Weather,
 )
@@ -81,11 +83,19 @@ def _open_csv(path: Path) -> list[dict[str, str]]:
 # Row helpers
 # ---------------------------------------------------------------------------
 
-def _require(row: Mapping[str, str], key: str, *, source: str) -> str:
-    """Return the stripped value at ``key`` or raise ``DataError``."""
-    if key not in row or row[key] is None or row[key].strip() == "":
+def _require(row: Mapping[str, Any], key: str, *, source: str) -> str:
+    """Return the stripped value at ``key`` or raise ``DataError``.
+
+    Generator rows carry native integers/floats while CSV rows carry strings;
+    both are normalised here so the same parser serves both feeds.
+    """
+    value = row.get(key)
+    if value is None:
         raise DataError(f"{source}: missing required field {key!r}")
-    return row[key].strip()
+    text = str(value).strip()
+    if not text:
+        raise DataError(f"{source}: missing required field {key!r}")
+    return text
 
 
 def _check_row_sums(row: Mapping[Any, float], *, source: str) -> None:
@@ -196,29 +206,93 @@ def load_responders(path: Path) -> list[Responder]:
 
 
 # ---------------------------------------------------------------------------
-# incidents.csv
+# shifts.csv
 # ---------------------------------------------------------------------------
 
-def load_incidents(path: Path) -> list[Incident]:
+def load_shifts(path: Path) -> dict[str, tuple[ShiftInterval, ...]]:
+    """Parse ``shifts.csv`` into ordered, non-overlapping duty intervals.
+
+    The file is optional for legacy scenarios; missing duty windows mean
+    unrestricted availability.  Unknown responder ids are rejected later by
+    :func:`load_scenario` once the responder roster is known.
+    """
     rows = _open_csv(path)
-    incidents: list[Incident] = []
+    grouped: dict[str, list[ShiftInterval]] = {}
     for idx, row in enumerate(rows, start=2):
         src = f"{path}:line{idx}"
         try:
-            incidents.append(
-                Incident(
-                    incident_id=_require(row, "incident_id", source=src),
-                    location=_require(row, "location", source=src),
-                    priority=Priority(_require(row, "priority", source=src)),
-                    deadline=float(_require(row, "deadline", source=src)),
-                    required_capability=_require(row, "required_capability", source=src),
-                    timestamp=float(_require(row, "timestamp", source=src)),
-                    time_required=float(_require(row, "time_required", source=src)),
-                )
+            responder_id = _require(row, "responder_id", source=src)
+            interval = ShiftInterval(
+                start=float(_require(row, "shift_start", source=src)),
+                end=float(_require(row, "shift_end", source=src)),
             )
         except (ValueError, TypeError) as e:
             raise DataError(f"{src}: {e}") from e
-    return incidents
+        grouped.setdefault(responder_id, []).append(interval)
+
+    result: dict[str, tuple[ShiftInterval, ...]] = {}
+    for responder_id, intervals in grouped.items():
+        ordered = tuple(sorted(intervals, key=lambda s: (s.start, s.end)))
+        for previous, current in zip(ordered, ordered[1:]):
+            if current.start < previous.end:
+                raise DataError(
+                    f"{path}: overlapping shifts for {responder_id!r}: "
+                    f"{previous.start}-{previous.end} and "
+                    f"{current.start}-{current.end}"
+                )
+        result[responder_id] = ordered
+    return result
+
+
+def _attach_shifts(
+    responders: list[Responder],
+    shifts: dict[str, tuple[ShiftInterval, ...]],
+) -> list[Responder]:
+    known = {r.responder_id for r in responders}
+    unknown = sorted(set(shifts) - known)
+    if unknown:
+        raise DataError(
+            f"shifts.csv references unknown responder ids: {unknown}"
+        )
+    return [
+        replace(
+            responder,
+            shift_intervals=shifts.get(responder.responder_id, ()),
+        )
+        for responder in responders
+    ]
+
+
+# ---------------------------------------------------------------------------
+# incidents.csv
+# ---------------------------------------------------------------------------
+
+def incident_from_row(
+    row: Mapping[str, Any], *, source: str = "incident row"
+) -> Incident:
+    """Construct one :class:`Incident` from a CSV or generator-style row."""
+    try:
+        return Incident(
+            incident_id=_require(row, "incident_id", source=source),
+            location=_require(row, "location", source=source),
+            priority=Priority(_require(row, "priority", source=source)),
+            deadline=float(_require(row, "deadline", source=source)),
+            required_capability=_require(
+                row, "required_capability", source=source
+            ),
+            timestamp=float(_require(row, "timestamp", source=source)),
+            time_required=float(_require(row, "time_required", source=source)),
+        )
+    except (ValueError, TypeError) as e:
+        raise DataError(f"{source}: {e}") from e
+
+
+def load_incidents(path: Path) -> list[Incident]:
+    rows = _open_csv(path)
+    return [
+        incident_from_row(row, source=f"{path}:line{idx}")
+        for idx, row in enumerate(rows, start=2)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -381,22 +455,40 @@ def load_traffic_probabilities(path: Path) -> HMMParameters:
 # Orchestration
 # ---------------------------------------------------------------------------
 
-def load_scenario(scenario_dir: Path) -> Scenario:
+def load_scenario(
+    scenario_dir: Path, *, require_incidents: bool = True
+) -> Scenario:
     """Load every file in ``scenario_dir`` and assemble a :class:`Scenario`.
 
     Builds the :class:`Graph` from the parsed nodes and roads, but does **not**
     validate referential integrity — use :func:`build_scenario` for that.
+
+    ``shifts.csv`` is optional: when absent, responders keep unrestricted
+    duty (A1 behaviour).  ``require_incidents=False`` is used by generator
+    mode: it never loads incident rows, even if a file happens to exist, so
+    the simulator can only see incidents released through its feed.
     """
     scenario_dir = Path(scenario_dir)
     if not scenario_dir.is_dir():
         raise DataError(f"not a directory: {scenario_dir}")
 
     nodes, roads = load_city_graph(scenario_dir / "city_graph.json")
+    responders = load_responders(scenario_dir / "responders.csv")
+    shifts_path = scenario_dir / "shifts.csv"
+    if shifts_path.is_file():
+        responders = _attach_shifts(responders, load_shifts(shifts_path))
+
+    incidents = (
+        load_incidents(scenario_dir / "incidents.csv")
+        if require_incidents
+        else []
+    )
+
     return Scenario(
         nodes=nodes,
         roads=roads,
-        responders=load_responders(scenario_dir / "responders.csv"),
-        incidents=load_incidents(scenario_dir / "incidents.csv"),
+        responders=responders,
+        incidents=incidents,
         road_reports=load_road_reports(scenario_dir / "road_reports.csv"),
         observed_traffic=load_observed_traffic(scenario_dir / "observed_traffic.csv"),
         road_cpt=load_road_probabilities(scenario_dir / "road_probabilities.json"),
@@ -405,7 +497,9 @@ def load_scenario(scenario_dir: Path) -> Scenario:
     )
 
 
-def build_scenario(scenario_dir: Path) -> Scenario:
+def build_scenario(
+    scenario_dir: Path, *, require_incidents: bool = True
+) -> Scenario:
     """Load a scenario and validate referential integrity.
 
     Hard errors (raise :class:`DataError`):
@@ -428,7 +522,9 @@ def build_scenario(scenario_dir: Path) -> Scenario:
     problems (unknown incident / responder locations) still fail fast, because
     the system cannot route to or from a node it does not know.
     """
-    scenario = load_scenario(scenario_dir)
+    scenario = load_scenario(
+        scenario_dir, require_incidents=require_incidents
+    )
     problems: list[str] = list(scenario.graph.validate())
 
     for inc in scenario.incidents:

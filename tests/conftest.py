@@ -15,3 +15,9 @@ def fixtures_root() -> Path:
 def tiny_dir(fixtures_root: Path) -> Path:
     """Full valid scenario used across Stage 2+ tests."""
     return fixtures_root / "tiny"
+
+
+@pytest.fixture(scope="session")
+def a2_tiny_dir(fixtures_root: Path) -> Path:
+    """Small A2 scenario with shifts and multi-skill incidents."""
+    return fixtures_root / "a2_tiny"

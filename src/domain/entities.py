@@ -11,7 +11,7 @@ and can be constructed from the raw CSV strings (e.g. ``Priority("Critical")``).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 
@@ -121,6 +121,39 @@ class Road:
 
 
 @dataclass(frozen=True)
+class ShiftInterval:
+    """One public on-duty interval for a responder.
+
+    The interval is half-open: ``shift_start <= t < shift_end``.  Starting an
+    assignment exactly at ``shift_end`` is therefore off duty.  Intervals are
+    ordered and non-overlapping by the time they are attached to a responder.
+    """
+
+    start: float
+    end: float
+
+    def __post_init__(self) -> None:
+        if not (self.start >= 0.0):
+            raise ValueError(
+                f"ShiftInterval.start must be a finite number >= 0, "
+                f"got {self.start!r}"
+            )
+        if not (self.end > self.start and self.end >= 0.0):
+            raise ValueError(
+                f"ShiftInterval.end must be greater than start, "
+                f"got start={self.start!r}, end={self.end!r}"
+            )
+
+    def contains(self, time: float) -> bool:
+        """Whether ``time`` lies in ``[start, end)``."""
+        return self.start <= time < self.end
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+
+@dataclass(frozen=True)
 class Responder:
     """An emergency unit that can be dispatched to incidents.
 
@@ -128,6 +161,10 @@ class Responder:
     to a ``frozenset`` in ``__post_init__`` so membership tests and hashing
     are cheap. ``availability`` and ``time_until_available`` describe the state
     at ``t = 0``; the simulation engine owns the evolving state thereafter.
+
+    ``shift_intervals`` is empty for legacy A1 scenarios; an empty tuple means
+    unrestricted duty.  When intervals are supplied they are sorted and
+    checked for overlaps.
     """
 
     responder_id: str
@@ -136,6 +173,7 @@ class Responder:
     capabilities: frozenset[str]
     availability: Availability
     time_until_available: float      # seconds from t=0
+    shift_intervals: tuple[ShiftInterval, ...] = ()
 
     def __post_init__(self) -> None:
         # Accept any iterable; store as frozenset.
@@ -150,6 +188,32 @@ class Responder:
                 f"Responder.time_until_available must be >= 0, "
                 f"got {self.time_until_available!r}"
             )
+
+        intervals = tuple(self.shift_intervals)
+        for interval in intervals:
+            if not isinstance(interval, ShiftInterval):
+                raise TypeError(
+                    "Responder.shift_intervals must contain ShiftInterval "
+                    f"objects, got {type(interval).__name__}"
+                )
+        ordered = tuple(sorted(intervals, key=lambda s: (s.start, s.end)))
+        for previous, current in zip(ordered, ordered[1:]):
+            if current.start < previous.end:
+                raise ValueError(
+                    "Responder.shift_intervals must not overlap: "
+                    f"{previous.start}-{previous.end} and "
+                    f"{current.start}-{current.end}"
+                )
+        object.__setattr__(self, "shift_intervals", ordered)
+
+    def is_on_duty(self, time: float) -> bool:
+        """Whether the responder is on duty at ``time``.
+
+        An empty interval tuple means legacy unrestricted duty.
+        """
+        if not self.shift_intervals:
+            return True
+        return any(interval.contains(time) for interval in self.shift_intervals)
 
 
 @dataclass(frozen=True)
@@ -170,6 +234,12 @@ class Incident:
     timestamp: float               # when the incident becomes known
     time_required: float           # busy time after arrival
 
+    # Parsed once in __post_init__; not a constructor field, not compared, not
+    # part of the hash.  The raw string remains the authoritative CSV value.
+    _required_capabilities: frozenset[str] = field(
+        init=False, repr=False, compare=False
+    )
+
     def __post_init__(self) -> None:
         if not isinstance(self.priority, Priority):
             object.__setattr__(self, "priority", Priority(self.priority))
@@ -182,6 +252,22 @@ class Incident:
                 f"Incident.time_required must be > 0, "
                 f"got {self.time_required!r}"
             )
+        required = frozenset(
+            part.strip()
+            for part in self.required_capability.split(";")
+            if part.strip()
+        )
+        if not required:
+            raise ValueError(
+                "Incident.required_capability must contain at least one "
+                f"non-empty skill, got {self.required_capability!r}"
+            )
+        object.__setattr__(self, "_required_capabilities", required)
+
+    @property
+    def required_capabilities(self) -> frozenset[str]:
+        """The semicolon-separated requirement parsed as a skill set."""
+        return self._required_capabilities
 
 
 @dataclass(frozen=True)

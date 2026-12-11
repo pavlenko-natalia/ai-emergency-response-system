@@ -20,6 +20,8 @@ from dataclasses import dataclass
 
 from src.domain.entities import Incident, Responder
 from src.domain.scenario import Scenario
+from src.planning.repositioning import Repositioning
+from src.planning.routing import Route
 from src.planning.schedule import Assignment
 from src.planning.travel_time import EdgeCostModel
 from src.config import TIME_EPSILON
@@ -36,6 +38,7 @@ class Violation:
     kind: str
     assignment_idx: int
     detail: str
+    move_idx: int = -1
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +49,10 @@ def validate_plan(
     plan: Sequence[Assignment],
     scenario: Scenario,
     cost: EdgeCostModel,
+    *,
+    require_shift_completion: bool = False,
+    incidents: Sequence[Incident] | None = None,
+    repositionings: Sequence[Repositioning] = (),
 ) -> list[Violation]:
     """Return every hard-constraint violation in ``plan`` (empty if valid).
 
@@ -61,9 +68,12 @@ def validate_plan(
       * ``route.total_time`` / ``total_distance`` match the recomputed values,
       * ``arrival_time == start_time + route.total_time``,
       * ``busy_until == arrival_time + incident.time_required``,
-      * responder has the required capability,
+      * responder holds every required skill (A2 superset rule),
       * ``start_time >= incident.timestamp`` (online planning),
-      * route ends at ``incident.location``.
+      * route ends at ``incident.location``,
+      * ``start_time`` falls inside one on-duty interval (when shifts exist);
+        with ``require_shift_completion=True`` the whole busy interval must
+        also fit inside that same interval.
 
     Checked per responder:
       * first assignment starts at ``responder.start_location``,
@@ -74,9 +84,12 @@ def validate_plan(
     violations: list[Violation] = []
 
     responders_by_id = {r.responder_id: r for r in scenario.responders}
-    incidents_by_id = {i.incident_id: i for i in scenario.incidents}
+    incident_universe = scenario.incidents if incidents is None else incidents
+    incidents_by_id = {i.incident_id: i for i in incident_universe}
 
-    by_responder = _build_by_responder(plan, responders_by_id)
+    by_responder = _build_activity_chains(
+        plan, repositionings, responders_by_id
+    )
     _check_duplicate_incidents(plan, violations)
 
     for idx, a in enumerate(plan):
@@ -89,7 +102,9 @@ def validate_plan(
         _check_arrival_and_busy(idx, a, incident, violations)
         _check_capability(idx, a, responder, incident, violations)
         _check_online_planning(idx, a, incident, violations)
+        _check_duty(idx, a, responder, require_shift_completion, violations)
 
+    _check_moves(repositionings, scenario, cost, responders_by_id, violations)
     _check_responder_chains(by_responder, responders_by_id, violations)
 
     return violations
@@ -99,20 +114,53 @@ def validate_plan(
 # Index building
 # ---------------------------------------------------------------------------
 
-def _build_by_responder(
-    plan: Sequence[Assignment],
-    responders_by_id: dict[str, Responder],
-) -> dict[str, list[tuple[int, Assignment]]]:
-    """Group assignments by known responder, preserving plan order.
+@dataclass(frozen=True)
+class _ChainEntry:
+    """One activity in a responder's combined history."""
 
-    Assignments whose responder is unknown are intentionally excluded from
-    the chain check — they are flagged by :func:`_check_assignment_references`
-    and have no chain to validate.
-    """
-    by_responder: dict[str, list[tuple[int, Assignment]]] = {}
+    route: Route
+    start_time: float
+    end_time: float
+    assignment_idx: int
+    move_idx: int
+
+    @property
+    def is_move(self) -> bool:
+        return self.move_idx >= 0
+
+    def index(self) -> int:
+        return self.move_idx if self.is_move else self.assignment_idx
+
+
+def _build_activity_chains(
+    plan: Sequence[Assignment],
+    repositionings: Sequence[Repositioning],
+    responders_by_id: dict[str, Responder],
+) -> dict[str, list[_ChainEntry]]:
+    """Group assignments and moves by known responder, sorted by time."""
+    by_responder: dict[str, list[_ChainEntry]] = {}
     for idx, a in enumerate(plan):
         if a.responder_id in responders_by_id:
-            by_responder.setdefault(a.responder_id, []).append((idx, a))
+            by_responder.setdefault(a.responder_id, []).append(_ChainEntry(
+                route=a.route,
+                start_time=a.start_time,
+                end_time=a.busy_until,
+                assignment_idx=idx,
+                move_idx=-1,
+            ))
+    for idx, move in enumerate(repositionings):
+        if move.responder_id in responders_by_id:
+            by_responder.setdefault(move.responder_id, []).append(_ChainEntry(
+                route=move.route,
+                start_time=move.start_time,
+                end_time=move.arrival_time,
+                assignment_idx=-1,
+                move_idx=idx,
+            ))
+    for entries in by_responder.values():
+        entries.sort(key=lambda entry: (
+            entry.start_time, entry.assignment_idx, entry.move_idx
+        ))
     return by_responder
 
 
@@ -332,11 +380,50 @@ def _check_capability(
     """Flag assignments where the responder cannot perform the incident's capability."""
     if responder is None or incident is None:
         return
-    if incident.required_capability not in responder.capabilities:
+    required = incident.required_capabilities
+    missing = sorted(required - responder.capabilities)
+    if missing:
         violations.append(Violation(
             "capability_mismatch", idx,
-            f"{a.responder_id!r} lacks required capability "
-            f"{incident.required_capability!r}",
+            f"{a.responder_id!r} lacks required skill(s) "
+            f"{', '.join(repr(s) for s in missing)} "
+            f"(incident requires {sorted(required)!r})",
+        ))
+
+
+def _check_duty(
+    idx: int,
+    a: Assignment,
+    responder: Responder | None,
+    require_shift_completion: bool,
+    violations: list[Violation],
+) -> None:
+    """Flag assignment starts outside duty and (optionally) shift overruns.
+
+    An empty shift tuple means legacy unrestricted duty, so A1 plans are
+    unaffected.  Shifts are half-open: starting at ``shift_end`` is off duty.
+    """
+    if responder is None or not responder.shift_intervals:
+        return
+    interval = next(
+        (s for s in responder.shift_intervals if s.contains(a.start_time)),
+        None,
+    )
+    if interval is None:
+        violations.append(Violation(
+            "off_duty_start", idx,
+            f"{a.responder_id!r}: start_time={a.start_time!r} is outside "
+            f"every shift interval {[(s.start, s.end) for s in responder.shift_intervals]!r}",
+        ))
+        return
+    if (
+        require_shift_completion
+        and a.busy_until > interval.end + TIME_EPSILON
+    ):
+        violations.append(Violation(
+            "shift_completion_overrun", idx,
+            f"{a.responder_id!r}: busy_until={a.busy_until!r} exceeds "
+            f"shift_end={interval.end!r}",
         ))
 
 
@@ -356,76 +443,182 @@ def _check_online_planning(
 
 
 # ---------------------------------------------------------------------------
+# Repositioning checks
+# ---------------------------------------------------------------------------
+
+def _check_moves(
+    moves: Sequence[Repositioning],
+    scenario: Scenario,
+    cost: EdgeCostModel,
+    responders_by_id: dict[str, Responder],
+    violations: list[Violation],
+) -> None:
+    """Independently validate each committed move."""
+    for idx, move in enumerate(moves):
+        responder = responders_by_id.get(move.responder_id)
+        if responder is None:
+            violations.append(Violation(
+                "move_unknown_responder", -1,
+                f"responder {move.responder_id!r} not in scenario",
+                move_idx=idx,
+            ))
+            continue
+
+        if not move.route.path:
+            violations.append(Violation(
+                "move_empty_route", -1, "move route.path is empty",
+                move_idx=idx,
+            ))
+            continue
+        if move.route.path[-1] != move.target_node:
+            violations.append(Violation(
+                "move_wrong_target", -1,
+                f"route ends at {move.route.path[-1]!r}, target is "
+                f"{move.target_node!r}",
+                move_idx=idx,
+            ))
+
+        route_ok = True
+        recomputed_time = 0.0
+        recomputed_distance = 0.0
+        for u, v in zip(move.route.path, move.route.path[1:]):
+            road = scenario.graph.road(u, v)
+            if road is None:
+                violations.append(Violation(
+                    "move_route_disconnected", -1,
+                    f"no road {u!r} -> {v!r}",
+                    move_idx=idx,
+                ))
+                route_ok = False
+                continue
+            edge_cost = cost.edge_cost(u, v)
+            if edge_cost is None:
+                violations.append(Violation(
+                    "move_route_impassable", -1,
+                    f"edge {u!r} -> {v!r} is impassable",
+                    move_idx=idx,
+                ))
+                route_ok = False
+                continue
+            recomputed_time += edge_cost
+            recomputed_distance += road.distance
+
+        if route_ok:
+            if abs(recomputed_time - move.route.total_time) > (
+                TIME_EPSILON * max(1.0, abs(recomputed_time))
+            ):
+                violations.append(Violation(
+                    "move_route_cost_mismatch", -1,
+                    f"route.total_time={move.route.total_time!r}, "
+                    f"recomputed={recomputed_time!r}",
+                    move_idx=idx,
+                ))
+            if abs(recomputed_distance - move.route.total_distance) > (
+                TIME_EPSILON * max(1.0, abs(recomputed_distance))
+            ):
+                violations.append(Violation(
+                    "move_route_distance_mismatch", -1,
+                    f"route.total_distance={move.route.total_distance!r}, "
+                    f"recomputed={recomputed_distance!r}",
+                    move_idx=idx,
+                ))
+
+        expected_arrival = move.start_time + move.route.total_time
+        if abs(move.arrival_time - expected_arrival) > (
+            TIME_EPSILON * max(1.0, abs(expected_arrival))
+        ):
+            violations.append(Violation(
+                "move_arrival_time_mismatch", -1,
+                f"arrival={move.arrival_time!r}, start+route="
+                f"{expected_arrival!r}",
+                move_idx=idx,
+            ))
+
+        if responder.shift_intervals:
+            interval = next(
+                (s for s in responder.shift_intervals if s.contains(move.start_time)),
+                None,
+            )
+            if interval is None:
+                violations.append(Violation(
+                    "move_off_duty", -1,
+                    f"start_time={move.start_time!r} is outside every shift",
+                    move_idx=idx,
+                ))
+            elif move.arrival_time > interval.end + TIME_EPSILON:
+                violations.append(Violation(
+                    "move_shift_completion_overrun", -1,
+                    f"arrival={move.arrival_time!r} exceeds "
+                    f"shift_end={interval.end!r}",
+                    move_idx=idx,
+                ))
+
+
+# ---------------------------------------------------------------------------
 # Per-responder chain checks
 # ---------------------------------------------------------------------------
 
 def _check_responder_chains(
-    by_responder: dict[str, list[tuple[int, Assignment]]],
+    by_responder: dict[str, list[_ChainEntry]],
     responders_by_id: dict[str, Responder],
     violations: list[Violation],
 ) -> None:
     """Validate origin, availability, and continuity of each responder's chain.
 
-    Assignments for a responder are considered in chronological order by
-    ``start_time`` — the plan's own ordering is irrelevant because chains
-    are defined by time.
+    Assignments and moves are considered together in chronological order;
+    a move is a fixed activity inserted between incident assignments.
     """
     for responder_id, entries in by_responder.items():
-        entries_sorted = sorted(entries, key=lambda p: p[1].start_time)
         responder = responders_by_id[responder_id]
-        _check_first_assignment(entries_sorted[0], responder, violations)
-        _check_consecutive_pairs(responder_id, entries_sorted, violations)
+        _check_first_activity(entries[0], responder, violations)
+        _check_consecutive_pairs(responder_id, entries, violations)
 
 
-def _check_first_assignment(
-    first: tuple[int, Assignment],
+def _check_first_activity(
+    first: _ChainEntry,
     responder: Responder,
     violations: list[Violation],
 ) -> None:
-    """Check the first assignment's origin and against ``time_until_available``."""
-    first_idx, first_a = first
-    if first_a.route.path and first_a.route.path[0] != responder.start_location:
+    """Check the first activity's origin and against ``time_until_available``."""
+    if first.route.path and first.route.path[0] != responder.start_location:
         violations.append(Violation(
-            "wrong_origin", first_idx,
-            f"first route starts at {first_a.route.path[0]!r}, "
+            "wrong_origin", first.index(),
+            f"first route starts at {first.route.path[0]!r}, "
             f"expected {responder.start_location!r}",
+            move_idx=first.move_idx if first.is_move else -1,
         ))
-    if first_a.start_time + TIME_EPSILON < responder.time_until_available:
+    if first.start_time + TIME_EPSILON < responder.time_until_available:
         violations.append(Violation(
-            "responder_not_available", first_idx,
-            f"start_time={first_a.start_time!r} < "
+            "responder_not_available",
+            first.assignment_idx,
+            f"start_time={first.start_time!r} < "
             f"time_until_available={responder.time_until_available!r}",
+            move_idx=first.move_idx,
         ))
 
 
 def _check_consecutive_pairs(
     responder_id: str,
-    entries_sorted: list[tuple[int, Assignment]],
+    entries_sorted: list[_ChainEntry],
     violations: list[Violation],
 ) -> None:
-    """Check each (previous, current) pair for chain continuity and overlap.
-
-    * ``chain_broken`` requires both routes to be non-empty (an empty route
-      has no endpoints to compare).
-    * ``overlap`` is checked regardless of route emptiness; ``busy_until``
-      is well-defined even for a same-node assignment.
-    """
-    for (_prev_idx, prev), (cur_idx, cur) in zip(
-        entries_sorted, entries_sorted[1:]
-    ):
+    """Check each (previous, current) pair for continuity and overlap."""
+    for prev, cur in zip(entries_sorted, entries_sorted[1:]):
         if prev.route.path and cur.route.path:
             if cur.route.path[0] != prev.route.path[-1]:
                 violations.append(Violation(
-                    "chain_broken", cur_idx,
+                    "chain_broken", cur.index(),
                     f"route starts at {cur.route.path[0]!r}, "
                     f"previous ended at {prev.route.path[-1]!r}",
+                    move_idx=cur.move_idx if cur.is_move else -1,
                 ))
-        if cur.start_time + TIME_EPSILON < prev.busy_until:
+        if cur.start_time + TIME_EPSILON < prev.end_time:
             violations.append(Violation(
-                "overlap", cur_idx,
+                "overlap", cur.index(),
                 f"{responder_id!r}: previous busy_until="
-                f"{prev.busy_until!r}, next start_time="
+                f"{prev.end_time!r}, next start_time="
                 f"{cur.start_time!r}",
+                move_idx=cur.move_idx if cur.is_move else -1,
             ))
 
 
@@ -434,7 +627,10 @@ def _check_consecutive_pairs(
 # ---------------------------------------------------------------------------
 
 def deadline_violations(
-    plan: Sequence[Assignment], scenario: Scenario
+    plan: Sequence[Assignment],
+    scenario: Scenario,
+    *,
+    incidents: Sequence[Incident] | None = None,
 ) -> list[Violation]:
     """Return every deadline miss in ``plan`` (soft — reported, not fatal).
 
@@ -442,7 +638,8 @@ def deadline_violations(
     the incident id, the arrival time, the deadline, and the lateness.
     Unknown incidents are skipped (already reported by :func:`validate_plan`).
     """
-    incidents_by_id = {i.incident_id: i for i in scenario.incidents}
+    incident_universe = scenario.incidents if incidents is None else incidents
+    incidents_by_id = {i.incident_id: i for i in incident_universe}
     misses: list[Violation] = []
     for idx, a in enumerate(plan):
         incident = incidents_by_id.get(a.incident_id)

@@ -1,0 +1,6 @@
+responder_id,shift_start,shift_end
+R1,0,100
+R1,200,1000
+R2,50,1000
+R3,0,1000
+R4,0,1000

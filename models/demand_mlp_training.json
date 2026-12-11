@@ -1,0 +1,504 @@
+{
+  "model": "models/demand_mlp.json",
+  "config": {
+    "hidden_layers": [
+      32
+    ],
+    "learning_rate": 0.006,
+    "epochs": 100,
+    "batch_size": 32,
+    "l2": 0.0001,
+    "seed": 42
+  },
+  "metadata": {
+    "generator_seed": 42,
+    "training_days": 96,
+    "validation_days": 24,
+    "sample_step_s": 1800.0,
+    "target_window_s": 1800.0,
+    "generator_dir": "/Users/natalia/Uni/5/Artificie\u0308le intelligentie/Project/emergency-response-system/Assignment_2_Emergency_Response",
+    "notes": "Trained only on training days; validation days select the best epoch. Evaluation days are never used here.",
+    "train_examples": 2400,
+    "validation_examples": 600,
+    "train_mse": 0.9230404987483547,
+    "validation_mse": 0.9828472989472503,
+    "train_mae": 0.4808459254760001,
+    "validation_mae": 0.49501200800502393,
+    "best_epoch": 99,
+    "validation_mean_baseline_mse": 1.2604161616161615,
+    "validation_persistence_mse": 1.2317929292929297
+  },
+  "feature_names": [
+    "time_fraction",
+    "time_sin",
+    "time_cos",
+    "demand_1800_0_CPR",
+    "demand_1800_0_Evacuation",
+    "demand_1800_0_Fire suppression",
+    "demand_1800_0_First aid",
+    "demand_1800_0_Law enforcement",
+    "demand_1800_0_Life support",
+    "demand_1800_0_Medical emergency",
+    "demand_1800_0_Pumping operations",
+    "demand_1800_0_Rescue",
+    "demand_1800_0_Security",
+    "demand_1800_0_Traffic control",
+    "demand_1800_1_CPR",
+    "demand_1800_1_Evacuation",
+    "demand_1800_1_Fire suppression",
+    "demand_1800_1_First aid",
+    "demand_1800_1_Law enforcement",
+    "demand_1800_1_Life support",
+    "demand_1800_1_Medical emergency",
+    "demand_1800_1_Pumping operations",
+    "demand_1800_1_Rescue",
+    "demand_1800_1_Security",
+    "demand_1800_1_Traffic control",
+    "demand_1800_2_CPR",
+    "demand_1800_2_Evacuation",
+    "demand_1800_2_Fire suppression",
+    "demand_1800_2_First aid",
+    "demand_1800_2_Law enforcement",
+    "demand_1800_2_Life support",
+    "demand_1800_2_Medical emergency",
+    "demand_1800_2_Pumping operations",
+    "demand_1800_2_Rescue",
+    "demand_1800_2_Security",
+    "demand_1800_2_Traffic control",
+    "demand_1800_3_CPR",
+    "demand_1800_3_Evacuation",
+    "demand_1800_3_Fire suppression",
+    "demand_1800_3_First aid",
+    "demand_1800_3_Law enforcement",
+    "demand_1800_3_Life support",
+    "demand_1800_3_Medical emergency",
+    "demand_1800_3_Pumping operations",
+    "demand_1800_3_Rescue",
+    "demand_1800_3_Security",
+    "demand_1800_3_Traffic control",
+    "demand_1800_4_CPR",
+    "demand_1800_4_Evacuation",
+    "demand_1800_4_Fire suppression",
+    "demand_1800_4_First aid",
+    "demand_1800_4_Law enforcement",
+    "demand_1800_4_Life support",
+    "demand_1800_4_Medical emergency",
+    "demand_1800_4_Pumping operations",
+    "demand_1800_4_Rescue",
+    "demand_1800_4_Security",
+    "demand_1800_4_Traffic control",
+    "demand_1800_5_CPR",
+    "demand_1800_5_Evacuation",
+    "demand_1800_5_Fire suppression",
+    "demand_1800_5_First aid",
+    "demand_1800_5_Law enforcement",
+    "demand_1800_5_Life support",
+    "demand_1800_5_Medical emergency",
+    "demand_1800_5_Pumping operations",
+    "demand_1800_5_Rescue",
+    "demand_1800_5_Security",
+    "demand_1800_5_Traffic control",
+    "demand_7200_0_CPR",
+    "demand_7200_0_Evacuation",
+    "demand_7200_0_Fire suppression",
+    "demand_7200_0_First aid",
+    "demand_7200_0_Law enforcement",
+    "demand_7200_0_Life support",
+    "demand_7200_0_Medical emergency",
+    "demand_7200_0_Pumping operations",
+    "demand_7200_0_Rescue",
+    "demand_7200_0_Security",
+    "demand_7200_0_Traffic control",
+    "demand_7200_1_CPR",
+    "demand_7200_1_Evacuation",
+    "demand_7200_1_Fire suppression",
+    "demand_7200_1_First aid",
+    "demand_7200_1_Law enforcement",
+    "demand_7200_1_Life support",
+    "demand_7200_1_Medical emergency",
+    "demand_7200_1_Pumping operations",
+    "demand_7200_1_Rescue",
+    "demand_7200_1_Security",
+    "demand_7200_1_Traffic control",
+    "demand_7200_2_CPR",
+    "demand_7200_2_Evacuation",
+    "demand_7200_2_Fire suppression",
+    "demand_7200_2_First aid",
+    "demand_7200_2_Law enforcement",
+    "demand_7200_2_Life support",
+    "demand_7200_2_Medical emergency",
+    "demand_7200_2_Pumping operations",
+    "demand_7200_2_Rescue",
+    "demand_7200_2_Security",
+    "demand_7200_2_Traffic control",
+    "demand_7200_3_CPR",
+    "demand_7200_3_Evacuation",
+    "demand_7200_3_Fire suppression",
+    "demand_7200_3_First aid",
+    "demand_7200_3_Law enforcement",
+    "demand_7200_3_Life support",
+    "demand_7200_3_Medical emergency",
+    "demand_7200_3_Pumping operations",
+    "demand_7200_3_Rescue",
+    "demand_7200_3_Security",
+    "demand_7200_3_Traffic control",
+    "demand_7200_4_CPR",
+    "demand_7200_4_Evacuation",
+    "demand_7200_4_Fire suppression",
+    "demand_7200_4_First aid",
+    "demand_7200_4_Law enforcement",
+    "demand_7200_4_Life support",
+    "demand_7200_4_Medical emergency",
+    "demand_7200_4_Pumping operations",
+    "demand_7200_4_Rescue",
+    "demand_7200_4_Security",
+    "demand_7200_4_Traffic control",
+    "demand_7200_5_CPR",
+    "demand_7200_5_Evacuation",
+    "demand_7200_5_Fire suppression",
+    "demand_7200_5_First aid",
+    "demand_7200_5_Law enforcement",
+    "demand_7200_5_Life support",
+    "demand_7200_5_Medical emergency",
+    "demand_7200_5_Pumping operations",
+    "demand_7200_5_Rescue",
+    "demand_7200_5_Security",
+    "demand_7200_5_Traffic control",
+    "priority_3600_Critical",
+    "priority_3600_High",
+    "priority_3600_Medium",
+    "priority_3600_Low",
+    "supply_0_CPR",
+    "supply_0_Evacuation",
+    "supply_0_Fire suppression",
+    "supply_0_First aid",
+    "supply_0_Law enforcement",
+    "supply_0_Life support",
+    "supply_0_Medical emergency",
+    "supply_0_Pumping operations",
+    "supply_0_Rescue",
+    "supply_0_Security",
+    "supply_0_Traffic control",
+    "supply_1_CPR",
+    "supply_1_Evacuation",
+    "supply_1_Fire suppression",
+    "supply_1_First aid",
+    "supply_1_Law enforcement",
+    "supply_1_Life support",
+    "supply_1_Medical emergency",
+    "supply_1_Pumping operations",
+    "supply_1_Rescue",
+    "supply_1_Security",
+    "supply_1_Traffic control",
+    "supply_2_CPR",
+    "supply_2_Evacuation",
+    "supply_2_Fire suppression",
+    "supply_2_First aid",
+    "supply_2_Law enforcement",
+    "supply_2_Life support",
+    "supply_2_Medical emergency",
+    "supply_2_Pumping operations",
+    "supply_2_Rescue",
+    "supply_2_Security",
+    "supply_2_Traffic control",
+    "supply_3_CPR",
+    "supply_3_Evacuation",
+    "supply_3_Fire suppression",
+    "supply_3_First aid",
+    "supply_3_Law enforcement",
+    "supply_3_Life support",
+    "supply_3_Medical emergency",
+    "supply_3_Pumping operations",
+    "supply_3_Rescue",
+    "supply_3_Security",
+    "supply_3_Traffic control",
+    "supply_4_CPR",
+    "supply_4_Evacuation",
+    "supply_4_Fire suppression",
+    "supply_4_First aid",
+    "supply_4_Law enforcement",
+    "supply_4_Life support",
+    "supply_4_Medical emergency",
+    "supply_4_Pumping operations",
+    "supply_4_Rescue",
+    "supply_4_Security",
+    "supply_4_Traffic control",
+    "supply_5_CPR",
+    "supply_5_Evacuation",
+    "supply_5_Fire suppression",
+    "supply_5_First aid",
+    "supply_5_Law enforcement",
+    "supply_5_Life support",
+    "supply_5_Medical emergency",
+    "supply_5_Pumping operations",
+    "supply_5_Rescue",
+    "supply_5_Security",
+    "supply_5_Traffic control"
+  ],
+  "output_labels": [
+    {
+      "district": 0,
+      "skill": "CPR"
+    },
+    {
+      "district": 0,
+      "skill": "Evacuation"
+    },
+    {
+      "district": 0,
+      "skill": "Fire suppression"
+    },
+    {
+      "district": 0,
+      "skill": "First aid"
+    },
+    {
+      "district": 0,
+      "skill": "Law enforcement"
+    },
+    {
+      "district": 0,
+      "skill": "Life support"
+    },
+    {
+      "district": 0,
+      "skill": "Medical emergency"
+    },
+    {
+      "district": 0,
+      "skill": "Pumping operations"
+    },
+    {
+      "district": 0,
+      "skill": "Rescue"
+    },
+    {
+      "district": 0,
+      "skill": "Security"
+    },
+    {
+      "district": 0,
+      "skill": "Traffic control"
+    },
+    {
+      "district": 1,
+      "skill": "CPR"
+    },
+    {
+      "district": 1,
+      "skill": "Evacuation"
+    },
+    {
+      "district": 1,
+      "skill": "Fire suppression"
+    },
+    {
+      "district": 1,
+      "skill": "First aid"
+    },
+    {
+      "district": 1,
+      "skill": "Law enforcement"
+    },
+    {
+      "district": 1,
+      "skill": "Life support"
+    },
+    {
+      "district": 1,
+      "skill": "Medical emergency"
+    },
+    {
+      "district": 1,
+      "skill": "Pumping operations"
+    },
+    {
+      "district": 1,
+      "skill": "Rescue"
+    },
+    {
+      "district": 1,
+      "skill": "Security"
+    },
+    {
+      "district": 1,
+      "skill": "Traffic control"
+    },
+    {
+      "district": 2,
+      "skill": "CPR"
+    },
+    {
+      "district": 2,
+      "skill": "Evacuation"
+    },
+    {
+      "district": 2,
+      "skill": "Fire suppression"
+    },
+    {
+      "district": 2,
+      "skill": "First aid"
+    },
+    {
+      "district": 2,
+      "skill": "Law enforcement"
+    },
+    {
+      "district": 2,
+      "skill": "Life support"
+    },
+    {
+      "district": 2,
+      "skill": "Medical emergency"
+    },
+    {
+      "district": 2,
+      "skill": "Pumping operations"
+    },
+    {
+      "district": 2,
+      "skill": "Rescue"
+    },
+    {
+      "district": 2,
+      "skill": "Security"
+    },
+    {
+      "district": 2,
+      "skill": "Traffic control"
+    },
+    {
+      "district": 3,
+      "skill": "CPR"
+    },
+    {
+      "district": 3,
+      "skill": "Evacuation"
+    },
+    {
+      "district": 3,
+      "skill": "Fire suppression"
+    },
+    {
+      "district": 3,
+      "skill": "First aid"
+    },
+    {
+      "district": 3,
+      "skill": "Law enforcement"
+    },
+    {
+      "district": 3,
+      "skill": "Life support"
+    },
+    {
+      "district": 3,
+      "skill": "Medical emergency"
+    },
+    {
+      "district": 3,
+      "skill": "Pumping operations"
+    },
+    {
+      "district": 3,
+      "skill": "Rescue"
+    },
+    {
+      "district": 3,
+      "skill": "Security"
+    },
+    {
+      "district": 3,
+      "skill": "Traffic control"
+    },
+    {
+      "district": 4,
+      "skill": "CPR"
+    },
+    {
+      "district": 4,
+      "skill": "Evacuation"
+    },
+    {
+      "district": 4,
+      "skill": "Fire suppression"
+    },
+    {
+      "district": 4,
+      "skill": "First aid"
+    },
+    {
+      "district": 4,
+      "skill": "Law enforcement"
+    },
+    {
+      "district": 4,
+      "skill": "Life support"
+    },
+    {
+      "district": 4,
+      "skill": "Medical emergency"
+    },
+    {
+      "district": 4,
+      "skill": "Pumping operations"
+    },
+    {
+      "district": 4,
+      "skill": "Rescue"
+    },
+    {
+      "district": 4,
+      "skill": "Security"
+    },
+    {
+      "district": 4,
+      "skill": "Traffic control"
+    },
+    {
+      "district": 5,
+      "skill": "CPR"
+    },
+    {
+      "district": 5,
+      "skill": "Evacuation"
+    },
+    {
+      "district": 5,
+      "skill": "Fire suppression"
+    },
+    {
+      "district": 5,
+      "skill": "First aid"
+    },
+    {
+      "district": 5,
+      "skill": "Law enforcement"
+    },
+    {
+      "district": 5,
+      "skill": "Life support"
+    },
+    {
+      "district": 5,
+      "skill": "Medical emergency"
+    },
+    {
+      "district": 5,
+      "skill": "Pumping operations"
+    },
+    {
+      "district": 5,
+      "skill": "Rescue"
+    },
+    {
+      "district": 5,
+      "skill": "Security"
+    },
+    {
+      "district": 5,
+      "skill": "Traffic control"
+    }
+  ]
+}

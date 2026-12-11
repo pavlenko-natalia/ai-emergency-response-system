@@ -19,7 +19,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.domain.entities import Incident
 from src.domain.scenario import Scenario
+from src.planning.repositioning import Repositioning
 from src.planning.schedule import Assignment
 from src.simulation.engine import SimulationResult, TimelineEvent
 from src.config import TIME_EPSILON
@@ -53,6 +55,17 @@ class Statistics:
     in_progress_ids: tuple[str, ...]
     unhandled_ids: tuple[str, ...]
     never_revealed_ids: tuple[str, ...]
+    # A2 details
+    incidents_revealed: int
+    multi_skill_incidents: int
+    multi_skill_handled: int
+    responders_with_shifts: int
+    off_duty_assignments: int
+    shift_completion_overruns: int
+    repositioning_moves: int
+    responders_repositioned: int
+    total_move_time_s: float
+    average_move_time_s: float
 
 
 # ---------------------------------------------------------------------------
@@ -90,12 +103,51 @@ def write_plan(plan: Sequence[Assignment], out_dir: Path) -> Path:
     return out_path
 
 
+def write_repositionings(
+    repositionings: Sequence[Repositioning], out_dir: Path
+) -> Path:
+    """Write ``repositioning.json`` (the move audit trail).
+
+    ``plan.json`` remains assignment-only; this file records every idle move
+    so a reviewer can reconstruct why a responder waited at a staging node.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "repositioning.json"
+
+    ordered = sorted(
+        repositionings,
+        key=lambda m: (m.start_time, m.responder_id, m.target_node),
+    )
+    payload = [
+        {
+            "responder_id": m.responder_id,
+            "target_node": m.target_node,
+            "district": m.district,
+            "route": list(m.route.path),
+            "start_time": m.start_time,
+            "arrival_time": m.arrival_time,
+            "reason": m.reason,
+            "predicted_value": m.predicted_value,
+        }
+        for m in ordered
+    ]
+    with out_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+        fh.write("\n")
+    logger.info("wrote %d repositioning moves to %s", len(payload), out_path)
+    return out_path
+
+
 # ---------------------------------------------------------------------------
 # statistics.txt
 # ---------------------------------------------------------------------------
 
 def compute_statistics(
-    result: SimulationResult, scenario: Scenario
+    result: SimulationResult,
+    scenario: Scenario,
+    *,
+    incidents: Sequence[Incident] | None = None,
 ) -> Statistics:
     """Compute the assignment's required statistics.
 
@@ -125,7 +177,8 @@ def compute_statistics(
         plan was built from — this is a programmer error, not a runtime
         condition.
     """
-    incidents_by_id = {i.incident_id: i for i in scenario.incidents}
+    incident_universe = scenario.incidents if incidents is None else incidents
+    incidents_by_id = {i.incident_id: i for i in incident_universe}
     assignments_by_id = {a.incident_id: a for a in result.final_plan}
 
     completed_ids: list[str] = []
@@ -152,8 +205,32 @@ def compute_statistics(
             on_time_completed += 1
 
     n_completed = len(completed_ids)
-    n_all = len(scenario.incidents)
+    n_all = len(incident_universe)
     n_revealed = n_all - len(never_revealed_ids)
+
+    responders_by_id = {r.responder_id: r for r in scenario.responders}
+    multi_skill_ids = {
+        inc.incident_id for inc in incident_universe
+        if len(inc.required_capabilities) > 1
+    }
+    multi_skill_handled = sum(
+        1 for iid in completed_ids if iid in multi_skill_ids
+    )
+    off_duty = 0
+    overruns = 0
+    for assignment in result.final_plan:
+        responder = responders_by_id.get(assignment.responder_id)
+        if responder is None or not responder.shift_intervals:
+            continue
+        if not responder.is_on_duty(assignment.start_time):
+            off_duty += 1
+            continue
+        interval = next(
+            s for s in responder.shift_intervals
+            if s.contains(assignment.start_time)
+        )
+        if assignment.busy_until > interval.end + TIME_EPSILON:
+            overruns += 1
     avg_response = (
         sum(response_times) / len(response_times) if response_times else 0.0
     )
@@ -177,11 +254,38 @@ def compute_statistics(
         in_progress_ids=tuple(sorted(in_progress_ids)),
         unhandled_ids=tuple(sorted(unhandled_ids)),
         never_revealed_ids=tuple(sorted(never_revealed_ids)),
+        incidents_revealed=n_revealed,
+        multi_skill_incidents=len(multi_skill_ids),
+        multi_skill_handled=multi_skill_handled,
+        responders_with_shifts=sum(
+            1 for r in scenario.responders if r.shift_intervals
+        ),
+        off_duty_assignments=off_duty,
+        shift_completion_overruns=overruns,
+        repositioning_moves=len(result.repositionings),
+        responders_repositioned=len({
+            move.responder_id for move in result.repositionings
+        }),
+        total_move_time_s=sum(
+            move.arrival_time - move.start_time
+            for move in result.repositionings
+        ),
+        average_move_time_s=(
+            sum(
+                move.arrival_time - move.start_time
+                for move in result.repositionings
+            ) / len(result.repositionings)
+            if result.repositionings else 0.0
+        ),
     )
 
 
 def write_statistics(
-    result: SimulationResult, scenario: Scenario, out_dir: Path
+    result: SimulationResult,
+    scenario: Scenario,
+    out_dir: Path,
+    *,
+    incidents: Sequence[Incident] | None = None,
 ) -> Path:
     """Write ``statistics.txt`` to ``out_dir``; return the written path.
 
@@ -204,7 +308,7 @@ def write_statistics(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "statistics.txt"
 
-    stats = compute_statistics(result, scenario)
+    stats = compute_statistics(result, scenario, incidents=incidents)
 
     lines: list[str] = []
     lines.append(f"{stats.incidents_handled} incidents handled")
@@ -255,6 +359,29 @@ def write_statistics(
         lines.append(
             "Never-revealed incident IDs: " + ", ".join(stats.never_revealed_ids)
         )
+    lines.append(
+        f"Multi-skill incidents (revealed): "
+        f"{stats.multi_skill_handled}/{stats.multi_skill_incidents} handled"
+    )
+    lines.append(
+        f"Responders with shifts: {stats.responders_with_shifts}"
+    )
+    lines.append(
+        f"Off-duty assignment starts: {stats.off_duty_assignments}"
+    )
+    lines.append(
+        f"Shift-completion overruns: {stats.shift_completion_overruns}"
+    )
+    lines.append(f"Repositioning moves: {stats.repositioning_moves}")
+    lines.append(
+        f"Responders repositioned: {stats.responders_repositioned}"
+    )
+    lines.append(
+        f"Total repositioning time: {stats.total_move_time_s:.1f} s"
+    )
+    lines.append(
+        f"Average move duration: {stats.average_move_time_s:.1f} s"
+    )
 
     with out_path.open("w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
@@ -301,6 +428,16 @@ def _format_timeline_event(ev: TimelineEvent) -> str:
         )
     if ev.kind == "responder_free":
         return f"RESPONDER_FREE     {ev.responder_id}"
+    if ev.kind == "shift_start":
+        return f"SHIFT_START  {ev.responder_id}"
+    if ev.kind == "reposition":
+        return (
+            f"REPOSITION  {ev.responder_id} -> district={ev.district} "
+            f"node={ev.location} start={ev.start_time:>8.2f} "
+            f"arrive={ev.arrival_time:>8.2f}"
+        )
+    if ev.kind == "reposition_arrived":
+        return f"REPOSITION_ARRIVED  {ev.responder_id} node={ev.location}"
     if ev.kind == "commit":
         return (
             f"COMMIT   {ev.responder_id:<5} -> {ev.incident_id:<5}  "

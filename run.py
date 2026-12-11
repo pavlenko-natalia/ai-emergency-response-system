@@ -26,7 +26,21 @@ import sys
 from pathlib import Path
 
 from src.io.loader import DataError, build_scenario
-from src.io.writer import write_plan, write_statistics, write_timeline
+from src.io.writer import (
+    write_plan,
+    write_repositionings,
+    write_statistics,
+    write_timeline,
+)
+from src.learning.geography import build_geography
+from src.learning.model import DEFAULT_MODEL_PATH, DemandModel
+from src.learning.policy import (
+    DEFAULT_MAX_MOVE_DURATION_S,
+    DEFAULT_MOVE_COOLDOWN_S,
+    DEFAULT_POLICY_TICK_S,
+    ForecastPolicyConfig,
+    ForecastRepositioningPolicy,
+)
 from src.planning.allocation import (
     ConstraintAllocator,
     GreedyAllocator,
@@ -34,6 +48,11 @@ from src.planning.allocation import (
 from src.planning.routing import AStarRouter
 from src.planning.travel_time import build_edge_cost_model
 from src.simulation.engine import SimulationConfig, SimulationEngine
+from src.simulation.feed import (
+    DEFAULT_GENERATOR_HORIZON_S,
+    DEFAULT_POLL_INTERVAL_S,
+    GeneratorIncidentFeed,
+)
 from src.validation.plan_validator import deadline_violations, validate_plan
 
 logger = logging.getLogger("run")
@@ -60,10 +79,79 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Allocation strategy (default: csp).",
     )
     p.add_argument(
-        "--horizon", type=float, default=float("inf"),
+        "--horizon", type=float, default=None,
         help=(
-            "Simulation horizon in seconds (default: simulate fully). "
-            "Events after the horizon are ignored."
+            "Simulation horizon in seconds. Default: simulate fully for "
+            "static scenarios, 43200 s for generator mode."
+        ),
+    )
+    p.add_argument(
+        "--feed", choices=("static", "generator"), default="static",
+        help=(
+            "Incident source. static replays incidents.csv at its recorded "
+            "timestamps; generator polls the A2 starter generator online."
+        ),
+    )
+    p.add_argument(
+        "--generator-dir", type=Path, default=None,
+        help=(
+            "Directory containing incident_generator.py and demand_process.py. "
+            "Defaults to the parent of --scenario in generator mode."
+        ),
+    )
+    p.add_argument(
+        "--seed", type=int, default=42,
+        help="Generator master seed (generator mode only; default: 42).",
+    )
+    p.add_argument(
+        "--day", type=int, default=0,
+        help="Generator day index (generator mode only; default: 0).",
+    )
+    p.add_argument(
+        "--split", choices=("training", "validation", "evaluation"),
+        default="training",
+        help="Generator split (generator mode only; default: training).",
+    )
+    p.add_argument(
+        "--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL_S,
+        help=(
+            "Generator polling interval in seconds "
+            f"(default: {DEFAULT_POLL_INTERVAL_S:g})."
+        ),
+    )
+    p.add_argument(
+        "--reposition", action="store_true",
+        help=(
+            "Enable learning-driven idle repositioning (generator mode only). "
+            "Needs a trained model; moves are written to repositioning.json."
+        ),
+    )
+    p.add_argument(
+        "--model", type=Path, default=DEFAULT_MODEL_PATH,
+        help=(
+            "Trained demand-model artifact for --reposition "
+            f"(default: {DEFAULT_MODEL_PATH})."
+        ),
+    )
+    p.add_argument(
+        "--policy-tick", type=float, default=DEFAULT_POLICY_TICK_S,
+        help=(
+            "Seconds between repositioning-policy ticks "
+            f"(default: {DEFAULT_POLICY_TICK_S:g})."
+        ),
+    )
+    p.add_argument(
+        "--max-move-duration", type=float, default=DEFAULT_MAX_MOVE_DURATION_S,
+        help=(
+            "Longest acceptable idle move in seconds "
+            f"(default: {DEFAULT_MAX_MOVE_DURATION_S:g})."
+        ),
+    )
+    p.add_argument(
+        "--move-cooldown", type=float, default=DEFAULT_MOVE_COOLDOWN_S,
+        help=(
+            "Minimum seconds between moves for one responder "
+            f"(default: {DEFAULT_MOVE_COOLDOWN_S:g})."
         ),
     )
     p.add_argument(
@@ -105,7 +193,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
-    scenario = build_scenario(args.scenario)
+    generator_mode = args.feed == "generator"
+    scenario = build_scenario(
+        args.scenario, require_incidents=not generator_mode
+    )
     logger.info(
         "scenario loaded: %d nodes, %d roads, %d responders, %d incidents",
         scenario.graph.nodes_count(),
@@ -117,18 +208,86 @@ def _run(args: argparse.Namespace) -> int:
     cost = build_edge_cost_model(scenario)
     router = AStarRouter(scenario.graph)
     allocator = _make_allocator(args.allocator, scenario, cost, router)
+
+    horizon = args.horizon
+    if horizon is None:
+        horizon = DEFAULT_GENERATOR_HORIZON_S if generator_mode else float("inf")
+
+    feed = None
+    if generator_mode:
+        generator_dir = args.generator_dir or args.scenario.parent
+        feed = GeneratorIncidentFeed(
+            seed=args.seed,
+            day=args.day,
+            split=args.split,
+            poll_interval=args.poll_interval,
+            horizon=horizon,
+            generator_dir=generator_dir,
+        )
+        logger.info(
+            "generator feed: seed=%d split=%s day=%d poll=%.0fs horizon=%.0fs",
+            args.seed, args.split, args.day, args.poll_interval, horizon,
+        )
+
+    repositioner = None
+    if args.reposition:
+        if not generator_mode:
+            raise DataError(
+                "--reposition is supported in generator mode only "
+                "(static A1 scenarios have no public district grid)"
+            )
+        geography = build_geography(scenario.nodes)
+        try:
+            model = DemandModel.load(args.model)
+        except (FileNotFoundError, ValueError) as exc:
+            raise DataError(
+                f"cannot load demand model {args.model}: {exc}"
+            ) from exc
+        if not model.compatible_with(scenario, geography):
+            raise DataError(
+                f"demand model {args.model} was trained on a different "
+                "city or roster"
+            )
+        repositioner = ForecastRepositioningPolicy(
+            model, geography,
+            ForecastPolicyConfig(
+                max_move_duration_s=args.max_move_duration,
+                move_cooldown_s=args.move_cooldown,
+            ),
+        )
+        logger.info(
+            "repositioning enabled: model=%s tick=%.0fs max_move=%.0fs "
+            "cooldown=%.0fs",
+            args.model, args.policy_tick, args.max_move_duration,
+            args.move_cooldown,
+        )
+
     engine = SimulationEngine(
         scenario, allocator, cost, router,
-        cfg=SimulationConfig(horizon=args.horizon),
+        cfg=SimulationConfig(
+            horizon=horizon,
+            policy_tick=args.policy_tick,
+            max_move_duration_s=args.max_move_duration,
+        ),
+        feed=feed,
+        repositioner=repositioner,
     )
     result = engine.run()
     logger.info(
-        "plan produced: %d assignments, %d replans, allocator=%s",
-        len(result.final_plan), len(result.replans), args.allocator,
+        "plan produced: %d assignments, %d moves, %d replans, "
+        "%d incidents released, allocator=%s",
+        len(result.final_plan), len(result.repositionings),
+        len(result.replans), len(result.incident_universe), args.allocator,
     )
 
-    hard = validate_plan(result.final_plan, scenario, cost)
-    soft = deadline_violations(result.final_plan, scenario)
+    hard = validate_plan(
+        result.final_plan, scenario, cost,
+        incidents=result.incident_universe,
+        repositionings=result.repositionings,
+    )
+    soft = deadline_violations(
+        result.final_plan, scenario, incidents=result.incident_universe
+    )
     for v in hard:
         logger.warning(
             "HARD  [%s] assignment#%d: %s",
@@ -141,9 +300,15 @@ def _run(args: argparse.Namespace) -> int:
         )
 
     plan_path = write_plan(result.final_plan, args.out)
-    stats_path = write_statistics(result, scenario, args.out)
+    stats_path = write_statistics(
+        result, scenario, args.out, incidents=result.incident_universe
+    )
     timeline_path = write_timeline(result.timeline, args.out)
-    logger.info("wrote %s, %s, and %s", plan_path, stats_path, timeline_path)
+    moves_path = write_repositionings(result.repositionings, args.out)
+    logger.info(
+        "wrote %s, %s, %s, and %s",
+        plan_path, stats_path, timeline_path, moves_path,
+    )
 
     if hard:
         logger.error(

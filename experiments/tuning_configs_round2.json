@@ -1,0 +1,54 @@
+[
+  {
+    "name": "baseline",
+    "reposition": false
+  },
+  {
+    "name": "conservative",
+    "move_cooldown": 1800.0,
+    "min_expected": 0.75,
+    "min_gain": 0.75,
+    "min_total_expected": 2.0,
+    "travel_cost_weight": 0.002
+  },
+  {
+    "name": "conservative_light",
+    "move_cooldown": 1800.0,
+    "min_expected": 0.75,
+    "min_gain": 0.75,
+    "min_total_expected": 2.0,
+    "travel_cost_weight": 0.001
+  },
+  {
+    "name": "conservative_heavy",
+    "move_cooldown": 1800.0,
+    "min_expected": 0.75,
+    "min_gain": 0.75,
+    "min_total_expected": 2.0,
+    "travel_cost_weight": 0.004
+  },
+  {
+    "name": "conservative_fast",
+    "move_cooldown": 900.0,
+    "min_expected": 0.75,
+    "min_gain": 0.75,
+    "min_total_expected": 2.0,
+    "travel_cost_weight": 0.002
+  },
+  {
+    "name": "very_conservative",
+    "move_cooldown": 3600.0,
+    "min_expected": 1.0,
+    "min_gain": 1.5,
+    "min_total_expected": 4.0,
+    "travel_cost_weight": 0.002
+  },
+  {
+    "name": "conservative_low_gain",
+    "move_cooldown": 1800.0,
+    "min_expected": 0.75,
+    "min_gain": 0.5,
+    "min_total_expected": 2.0,
+    "travel_cost_weight": 0.002
+  }
+]
